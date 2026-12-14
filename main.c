@@ -1,227 +1,212 @@
 #include <stdint.h>
 #include <stm32f10x.h>
 
-#define CS_LOW()    (GPIOA->BSRR = GPIO_BSRR_BR4)
-#define CS_HIGH()   (GPIOA->BSRR = GPIO_BSRR_BS4)
-#define DC_LOW()    (GPIOA->BSRR = GPIO_BSRR_BR1)
-#define DC_HIGH()   (GPIOA->BSRR = GPIO_BSRR_BS1)
-#define RES_LOW()   (GPIOA->BSRR = GPIO_BSRR_BR2)
-#define RES_HIGH()  (GPIOA->BSRR = GPIO_BSRR_BS2)
+#define UART_BAUD 9600UL
 
-#define DISP_WIDTH   128U
-#define DISP_PAGES   8U     /* 64 пикселя на 8 */
+/* UART */
 
-#define GLYPH_COLS   5U
-#define GLYPH_SCALE  8U
-#define GLYPH_X0     ((DISP_WIDTH - GLYPH_COLS * GLYPH_SCALE) / 2U)  /* будет по центру */
+static uint32_t get_pclk2(void) {
+	uint32_t sysclk;
+	uint32_t cfgr = RCC->CFGR;
 
-/* Период обновления счётчика, секунды */
-#define UPDATE_PERIOD_S  1U
+	switch ((cfgr >> 2) & 3U) {
+	case 0:
+	case 1:  sysclk = 8000000U; break;
+	default: {
+		uint32_t mul = ((cfgr >> 18) & 0xFU) + 2U;
+		if (mul > 16U) mul = 16U;
+		uint32_t src;
+		if (cfgr & RCC_CFGR_PLLSRC) {
+			src = (cfgr & RCC_CFGR_PLLXTPRE) ? 4000000U : 8000000U;
+		} else {
+			src = 4000000U;
+		}
+		sysclk = src * mul;
+		break;
+	}
+	}
 
-/* Шрифт 5x7, по колонкам, bit0 — верхняя строка */
-static const uint8_t font_digits[10][GLYPH_COLS] = {
-    {0x3E, 0x51, 0x49, 0x45, 0x3E},  /* 0 */
-    {0x00, 0x42, 0x7F, 0x40, 0x00},  /* 1 */
-    {0x42, 0x61, 0x51, 0x49, 0x46},  /* 2 */
-    {0x21, 0x41, 0x45, 0x4B, 0x31},  /* 3 */
-    {0x18, 0x14, 0x12, 0x7F, 0x10},  /* 4 */
-    {0x27, 0x45, 0x45, 0x45, 0x39},  /* 5 */
-    {0x3C, 0x4A, 0x49, 0x49, 0x30},  /* 6 */
-    {0x01, 0x71, 0x09, 0x05, 0x03},  /* 7 */
-    {0x36, 0x49, 0x49, 0x49, 0x36},  /* 8 */
-    {0x06, 0x49, 0x49, 0x29, 0x1E}   /* 9 */
-};
+	uint32_t hpre = (cfgr >> 4) & 0xFU;
+	static const uint8_t ahb_shift[8] = {1, 2, 3, 4, 6, 7, 8, 9};
+	uint32_t hclk = (hpre >= 8U) ? (sysclk >> ahb_shift[hpre - 8U]) : sysclk;
 
-/* Выставляется в прерывании TIM2 раз в секунду */
-static volatile uint8_t tick_flag = 0;
-
-/*  Задержка и SPI */
-
-void delay(uint32_t ticks) {
-    for (uint32_t i = 0; i < ticks; i++) {
-        __NOP();
-    }
+	uint32_t ppre2 = (cfgr >> 11) & 7U;
+	return (ppre2 < 4U) ? hclk : (hclk >> (ppre2 - 3U));
 }
 
-void SPI1_Init(void) {
-    RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_AFIOEN | RCC_APB2ENR_SPI1EN;
+void UART_Init(void) {
+	RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_AFIOEN | RCC_APB2ENR_USART1EN;
 
-    GPIOA->CRL &= ~((0xFU << 4)  | (0xFU << 8)  | (0xFU << 16) |
-                    (0xFU << 20) | (0xFU << 28));
-    GPIOA->CRL |=  ((0x3U << 4)  | (0x3U << 8)  | (0x3U << 16) |
-                    (0xBU << 20) | (0xBU << 28));
+	/* PA9: AF push-pull 50 МГц; PA10: вход с подтяжкой к питанию */
+	GPIOA->CRH &= ~((0xFU << 4) | (0xFU << 8));
+	GPIOA->CRH |=  ((0xBU << 4) | (0x8U << 8));
+	GPIOA->BSRR = GPIO_BSRR_BS10;
 
-    CS_HIGH();
-
-    SPI1->CR1 = SPI_CR1_CPOL | SPI_CR1_CPHA | SPI_CR1_MSTR |
-                SPI_CR1_BR_1 | SPI_CR1_SSM | SPI_CR1_SSI;
-    SPI1->CR1 |= SPI_CR1_SPE;
+	USART1->BRR = (uint16_t)((get_pclk2() + UART_BAUD / 2U) / UART_BAUD);
+	USART1->CR1 = USART_CR1_UE | USART_CR1_TE | USART_CR1_RE;
 }
 
-void SPI1_Write(uint8_t data) {
-    while (!(SPI1->SR & SPI_SR_TXE)) { }
-    SPI1->DR = data;
-    while (SPI1->SR & SPI_SR_BSY) { }
+void UART_Write(uint8_t data) {
+	while (!(USART1->SR & USART_SR_TXE));
+	USART1->DR = data;
 }
 
-uint8_t SPI1_Read(void) {
-    while (!(SPI1->SR & SPI_SR_TXE)) { }
-    SPI1->DR = 0;
-    while (!(SPI1->SR & SPI_SR_RXNE)) { }
-    return (uint8_t)SPI1->DR;
+uint8_t UART_Read(void) {
+	while (!(USART1->SR & USART_SR_RXNE));
+	return (uint8_t)USART1->DR;
 }
 
-/*  Команды SSD1306 */
-
-void display_cmd(uint8_t cmd) {
-    CS_LOW();
-    DC_LOW();
-    delay(1000);
-    SPI1_Write(cmd);
-    CS_HIGH();
+static void uart_puts(const char *s) {
+	while (*s) {
+		UART_Write((uint8_t)*s++);
+	}
 }
 
-/* Установка окна адресации */
-static void display_set_window(uint8_t col0, uint8_t col1,
-                               uint8_t page0, uint8_t page1) {
-    display_cmd(0x21); display_cmd(col0);  display_cmd(col1);
-    display_cmd(0x22); display_cmd(page0); display_cmd(page1);
+static void uart_put_int(int32_t value) {
+	char buf[12];
+	uint32_t pos = 0;
+	uint32_t mag;
+
+	if (value < 0) {
+		UART_Write('-');
+		mag = (uint32_t)(-(value + 1)) + 1U;
+	} else {
+		mag = (uint32_t)value;
+	}
+	do {
+		buf[pos++] = (char)('0' + (mag % 10U));
+		mag /= 10U;
+	} while (mag != 0U);
+	while (pos > 0U) {
+		UART_Write((uint8_t)buf[--pos]);
+	}
 }
 
-void display_init(void) {
-    RES_HIGH();
-    delay(100000);
-    RES_LOW();
-    delay(100000);
-    RES_HIGH();
-    delay(100000);
+/* Собственно калькулятор (посимвольный)*/
 
-    display_cmd(0xAE);                     /* Display OFF */
-    display_cmd(0xD5); display_cmd(0x80);  /* Clock divide / osc freq */
-    display_cmd(0xA8); display_cmd(0x3F);  /* Multiplex ratio: 64 строки */
-    display_cmd(0xD3); display_cmd(0x00);  /* Display offset = 0 */
-    display_cmd(0x40);                     /* Start line = 0 */
-    display_cmd(0x8D); display_cmd(0x14);  /* Charge pump ON */
-    display_cmd(0x20); display_cmd(0x00);  /* Горизонтальный режим адресации */
-    display_cmd(0xA1);                     /* Segment remap: SEG127 -> COL0 */
-    display_cmd(0xC8);                     /* COM scan direction: remapped */
-    display_cmd(0xDA); display_cmd(0x12);  /* COM pins config */
-    display_cmd(0x81); display_cmd(0xCF);  /* Контрастность */
-    display_cmd(0xD9); display_cmd(0xF1);  /* Pre-charge period */
-    display_cmd(0xDB); display_cmd(0x40);  /* VCOMH deselect level */
-    display_cmd(0xA4);                     /* Вывод из RAM */
-    display_cmd(0xA6);                     /* Normal (не инверсия) */
-    display_cmd(0xAF);                     /* Display ON */
+typedef enum { ERR_NONE = 0, ERR_SYNTAX, ERR_RANGE, ERR_DIV0 } err_t;
+
+static int64_t cur;        /* накапливаемая величина текущего операнда */
+static uint8_t digits;     /* сколько цифр уже введено в текущем операнде */
+static uint8_t sign_seen;  /* был ли знак перед операндом */
+static uint8_t neg;        /* знак отрицательный */
+static uint8_t in_b;       /* 0 - вводим первый операнд, 1 - второй */
+static int32_t opnd_a;
+static char    op;
+static err_t   err;
+
+static void calc_reset(void) {
+	cur = 0; digits = 0; sign_seen = 0; neg = 0;
+	in_b = 0; opnd_a = 0; op = 0; err = ERR_NONE;
 }
 
-/* Вывод одной большой цифры (0—9) по центру экрана */
-void display_digit(uint8_t digit) {
-    if (digit > 9U) {
-        digit = 0U;
-    }
-
-    display_set_window(0, DISP_WIDTH - 1U, 0, DISP_PAGES - 1U);
-
-    CS_LOW();
-    DC_HIGH();
-    delay(1000);
-
-    for (uint32_t page = 0; page < DISP_PAGES; page++) {
-        for (uint32_t col = 0; col < DISP_WIDTH; col++) {
-            uint8_t value = 0x00;
-            if (page < 7U &&
-                col >= GLYPH_X0 &&
-                col <  GLYPH_X0 + GLYPH_COLS * GLYPH_SCALE) {
-
-                uint32_t font_col = (col - GLYPH_X0) / GLYPH_SCALE;
-                if (font_digits[digit][font_col] & (1U << page)) {
-                    value = 0xFF;
-                }
-            }
-            SPI1_Write(value);
-        }
-    }
-
-    CS_HIGH();
+/* Закрывает текущий операнд, возвращает его значение */
+static int32_t take_operand(void) {
+	int64_t v = neg ? -cur : cur;
+	if (v > INT32_MAX || v < INT32_MIN) {
+		if (err == ERR_NONE) err = ERR_RANGE;
+		v = 0;
+	}
+	cur = 0; digits = 0; sign_seen = 0; neg = 0;
+	return (int32_t)v;
 }
 
-/*  Таймер: 1 Гц, источник тика для счётчика */
+static void calc_finish(void) {
+	/* пустая строка (например, LF после CR) - ничего не делаем */
+	if (!in_b && digits == 0 && !sign_seen && err == ERR_NONE) {
+		return;
+	}
 
-/* Частота тактирования таймеров определяется по текущим регистрам RCC */
-static uint32_t get_tim_clock(void) {
-    uint32_t sysclk;
-    uint32_t cfgr = RCC->CFGR;
+	uart_puts("\r\n");
 
-    switch ((cfgr >> 2) & 3U) {
-    case 0:  sysclk = 8000000U; break;                    /* HSI */
-    case 1:  sysclk = 8000000U; break;                    /* HSE (8 МГц) */
-    default: {                                            /* PLL */
-        uint32_t mul = ((cfgr >> 18) & 0xFU) + 2U;
-        if (mul > 16U) mul = 16U;
+	if (err == ERR_NONE && (!in_b || digits == 0)) {
+		err = ERR_SYNTAX;
+	}
 
-        uint32_t src;
-        if (cfgr & RCC_CFGR_PLLSRC) {
-            src = (cfgr & RCC_CFGR_PLLXTPRE) ? 4000000U : 8000000U;
-        } else {
-            src = 4000000U;                               /* HSI/2 */
-        }
-        sysclk = src * mul;
-        break;
-    }
-    }
+	int32_t b = 0;
+	if (err == ERR_NONE) {
+		b = take_operand();
+	}
 
-    /* AHB */
-    uint32_t hpre = (cfgr >> 4) & 0xFU;
-    static const uint8_t ahb_shift[8] = {1, 2, 3, 4, 6, 7, 8, 9};
-    uint32_t hclk = (hpre >= 8U) ? (sysclk >> ahb_shift[hpre - 8U]) : sysclk;
+	if (err == ERR_NONE) {
+		int64_t r = 0;
+		switch (op) {
+		case '+': r = (int64_t)opnd_a + b; break;
+		case '-': r = (int64_t)opnd_a - b; break;
+		case '*': r = (int64_t)opnd_a * b; break;
+		default:
+			if (b == 0)       err = ERR_DIV0;
+			else if (b == -1) r = -(int64_t)opnd_a;
+			else              r = opnd_a / b;
+			break;
+		}
+		if (err == ERR_NONE && (r > INT32_MAX || r < INT32_MIN)) {
+			err = ERR_RANGE;
+		}
+		if (err == ERR_NONE) {
+			uart_puts("= ");
+			uart_put_int((int32_t)r);
+			uart_puts("\r\n");
+		}
+	}
 
-    /* APB1 */
-    uint32_t ppre1 = (cfgr >> 8) & 7U;
-    if (ppre1 < 4U) {
-        return hclk;
-    }
-    return (hclk >> (ppre1 - 3U)) * 2U;
+	switch (err) {
+	case ERR_SYNTAX: uart_puts("Error: syntax\r\n");           break;
+	case ERR_RANGE:  uart_puts("Error: overflow\r\n");         break;
+	case ERR_DIV0:   uart_puts("Error: division by zero\r\n"); break;
+	default: break;
+	}
+
+	calc_reset();
+	uart_puts("> ");
 }
 
-void TIM2_Init(void) {
-    RCC->APB1ENR |= RCC_APB1ENR_TIM2EN;
+/* Обработка одного принятого символа */
+static void calc_feed(char c) {
+	if (c == '\r' || c == '\n' || c == '=') {
+		if (c == '=') UART_Write('=');
+		calc_finish();
+		return;
+	}
+	if (c == ' ' || c == '\t') {
+		return;
+	}
 
-    uint32_t tim_clk = get_tim_clock();
+	UART_Write((uint8_t)c); /* эхо */
 
-    /* Счётный такт 10 кГц → переполнение раз в UPDATE_PERIOD_S секунд */
-    TIM2->PSC = (uint16_t)(tim_clk / 10000U - 1U);
-    TIM2->ARR = (uint16_t)(10000U * UPDATE_PERIOD_S - 1U);
-    TIM2->EGR = TIM_EGR_UG;        /* применить PSC/ARR */
-    TIM2->SR  = 0;                 /* сбросить флаг от UG */
-    TIM2->DIER = TIM_DIER_UIE;     /* прерывание по переполнению */
+	if (c >= '0' && c <= '9') {
+		if (cur <= 2147483648LL) {
+			cur = cur * 10 + (c - '0');
+		}
+		digits++;
+		return;
+	}
 
-    NVIC_EnableIRQ(TIM2_IRQn);
-    TIM2->CR1 |= TIM_CR1_CEN;
-}
+	if ((c == '+' || c == '-') && digits == 0 && !sign_seen) {
+		sign_seen = 1; /* знак числа */
+		neg = (c == '-');
+		return;
+	}
 
-void TIM2_IRQHandler(void) {
-    if (TIM2->SR & TIM_SR_UIF) {
-        TIM2->SR &= ~TIM_SR_UIF;
-        tick_flag = 1;
-    }
+	if ((c == '+' || c == '-' || c == '*' || c == '/') && !in_b && digits > 0) {
+		opnd_a = take_operand(); /* бинарная операция */
+		op = c;
+		in_b = 1;
+		return;
+	}
+
+	if (err == ERR_NONE) {
+		err = ERR_SYNTAX; /* ждём Enter, затем ошибка */
+	}
 }
 
 int __attribute__((noreturn)) main(void) {
-    uint8_t counter = 0;
+	UART_Init();
+	calc_reset();
+	uart_puts("WORKING CALCULATOR\r\n> ");
 
-    SPI1_Init();
-    display_init();
-
-    /* Первая отрисовка — сразу после инициализации */
-    display_digit(counter);
-
-    TIM2_Init();
-
-    while (1) {
-        if (tick_flag) {
-            tick_flag = 0;
-            counter = (uint8_t)((counter + 1U) % 10U);
-            display_digit(counter);
-        }
-    }
+	for (;;) {
+		calc_feed((char)UART_Read());
+	}
 }
+
